@@ -161,3 +161,65 @@ def test_cli_commands(tmp_path: Path, monkeypatch) -> None:
     assert cli_main(["seed", "--use-fixtures"]) == 0
     assert cli_main(["report"]) == 0
 
+
+def test_exec_endpoint_auth_truncation_and_timeout(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    settings = _make_stage6_settings(tmp_path)
+    app = create_app(settings=settings)
+    client = AsgiTestClient(app)
+
+    # 1. Fail-closed when EXEC_API_KEY is unset
+    monkeypatch.delenv("EXEC_API_KEY", raising=False)
+    unconfigured = client.post("/api/exec", json_body={"command": "echo hi"})
+    assert unconfigured.status_code == 503
+
+    # 2. Missing or invalid X-API-Key returns 401
+    monkeypatch.setenv("EXEC_API_KEY", "test-secret-123")
+    missing_key = client.post("/api/exec", json_body={"command": "echo hi"})
+    assert missing_key.status_code == 401
+    wrong_key = client.post(
+        "/api/exec",
+        json_body={"command": "echo hi"},
+        headers={"X-API-Key": "wrong-key"},
+    )
+    assert wrong_key.status_code == 401
+
+    auth = {"X-API-Key": "test-secret-123"}
+    py = f'"{sys.executable}"'
+
+    # 3. Valid execution returns stdout and returncode=0
+    ok_resp = client.post(
+        "/api/exec",
+        json_body={"command": f'{py} -c "print(\'hello-exec\')"'},
+        headers=auth,
+    )
+    assert ok_resp.status_code == 200
+    ok_data = ok_resp.json()
+    assert ok_data["returncode"] == 0
+    assert ok_data["timed_out"] is False
+    assert "hello-exec" in ok_data["stdout"]
+
+    # 4. Output exceeding 10000 chars is capped cleanly
+    trunc_resp = client.post(
+        "/api/exec",
+        json_body={"command": f'{py} -c "print(\'A\' * 12000)"'},
+        headers=auth,
+    )
+    assert trunc_resp.status_code == 200
+    trunc_data = trunc_resp.json()
+    assert len(trunc_data["stdout"]) == 10000
+    assert trunc_data["stdout_truncated"] is True
+
+    # 5. Timeout returns timed_out=True and returncode=-1
+    timeout_resp = client.post(
+        "/api/exec",
+        json_body={"command": f'{py} -c "import time; time.sleep(3)"', "timeout": 1},
+        headers=auth,
+    )
+    assert timeout_resp.status_code == 200
+    timeout_data = timeout_resp.json()
+    assert timeout_data["timed_out"] is True
+    assert timeout_data["returncode"] == -1
+
+

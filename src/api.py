@@ -1,17 +1,20 @@
 """Stage 6: FastAPI Backend API & Zero-Dependency ASGI Test Client."""
 import asyncio
 from datetime import datetime
+import hmac
 import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import urllib.parse
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 from src.config import Settings, get_settings
 from src.live_tsetmc import LiveTsetmcClient
@@ -59,6 +62,39 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+
+class ExecRequest(BaseModel):
+    command: str = Field(..., min_length=1, max_length=4000)
+    timeout: int = Field(default=30, ge=1, le=60)
+
+
+def _format_exec_result(
+    returncode: int,
+    timed_out: bool,
+    raw_out: Any,
+    raw_err: Any,
+    max_stdout: int,
+    max_stderr: int,
+) -> Dict[str, Any]:
+    out_text = (
+        raw_out.decode("utf-8", errors="replace")
+        if isinstance(raw_out, bytes)
+        else (raw_out or "")
+    )
+    err_text = (
+        raw_err.decode("utf-8", errors="replace")
+        if isinstance(raw_err, bytes)
+        else (raw_err or "")
+    )
+    return {
+        "returncode": returncode,
+        "timed_out": timed_out,
+        "stdout": out_text[:max_stdout],
+        "stderr": err_text[:max_stderr],
+        "stdout_truncated": len(out_text) > max_stdout,
+        "stderr_truncated": len(err_text) > max_stderr,
+    }
 
 
 def create_app(
@@ -134,6 +170,42 @@ def create_app(
     @application.get("/api/livez")
     def get_livez() -> Dict[str, str]:
         return {"status": "ok"}
+
+    @application.post("/api/exec")
+    def run_exec(
+        payload: ExecRequest,
+        x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    ) -> Dict[str, Any]:
+        """Execute a terminal command inside the container when authorized via X-API-Key."""
+        expected_key = os.getenv("EXEC_API_KEY", "").strip()
+        if not expected_key:
+            raise HTTPException(
+                status_code=503,
+                detail="EXEC_API_KEY is not configured on the server",
+            )
+        if not x_api_key or not hmac.compare_digest(x_api_key, expected_key):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+
+        max_stdout = int(os.getenv("EXEC_MAX_STDOUT_CHARS", "10000"))
+        max_stderr = int(os.getenv("EXEC_MAX_STDERR_CHARS", "4000"))
+
+        try:
+            res = subprocess.run(
+                payload.command,
+                shell=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=payload.timeout,
+            )
+            return _format_exec_result(
+                int(res.returncode), False, res.stdout, res.stderr, max_stdout, max_stderr
+            )
+        except subprocess.TimeoutExpired as exc:
+            return _format_exec_result(
+                -1, True, exc.stdout, exc.stderr, max_stdout, max_stderr
+            )
 
     @application.get("/api/health")
     def get_health() -> Dict[str, Any]:
@@ -897,7 +969,14 @@ class AsgiTestClient:
     def __init__(self, app_instance: FastAPI) -> None:
         self.app = app_instance
 
-    def get(self, path: str, params: Optional[Dict[str, Any]] = None) -> AsgiResponse:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: Optional[Dict[str, Any]] = None,
+        json_body: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> AsgiResponse:
         parsed = urllib.parse.urlsplit(path)
         query_str = parsed.query
         if params:
@@ -905,16 +984,29 @@ class AsgiTestClient:
             extra_q = urllib.parse.urlencode(clean_params)
             query_str = f"{query_str}&{extra_q}".strip("&")
 
+        body_bytes = b""
+        raw_headers: List[tuple] = [
+            (b"host", b"testserver"),
+            (b"accept", b"application/json"),
+        ]
+        if json_body is not None:
+            body_bytes = json.dumps(json_body).encode("utf-8")
+            raw_headers.append((b"content-type", b"application/json"))
+            raw_headers.append((b"content-length", str(len(body_bytes)).encode("ascii")))
+        if headers:
+            for hk, hv in headers.items():
+                raw_headers.append((hk.lower().encode("latin1"), hv.encode("latin1")))
+
         scope = {
             "type": "http",
             "asgi": {"version": "3.0"},
             "http_version": "1.1",
-            "method": "GET",
+            "method": method,
             "scheme": "http",
             "path": parsed.path or "/",
             "raw_path": (parsed.path or "/").encode("utf-8"),
             "query_string": query_str.encode("utf-8"),
-            "headers": [(b"host", b"testserver"), (b"accept", b"application/json")],
+            "headers": raw_headers,
             "client": ("127.0.0.1", 50000),
             "server": ("testserver", 80),
         }
@@ -924,7 +1016,7 @@ class AsgiTestClient:
         body_chunks: List[bytes] = []
 
         async def receive() -> Dict[str, Any]:
-            return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.request", "body": body_bytes, "more_body": False}
 
         async def send(message: Dict[str, Any]) -> None:
             nonlocal status_code, resp_headers
@@ -939,6 +1031,17 @@ class AsgiTestClient:
 
         asyncio.run(self.app(scope, receive, send))
         return AsgiResponse(status_code=status_code, headers=resp_headers, body=b"".join(body_chunks))
+
+    def get(self, path: str, params: Optional[Dict[str, Any]] = None) -> AsgiResponse:
+        return self._request("GET", path, params=params)
+
+    def post(
+        self,
+        path: str,
+        json_body: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> AsgiResponse:
+        return self._request("POST", path, json_body=json_body, headers=headers)
 
 
 app = create_app()
